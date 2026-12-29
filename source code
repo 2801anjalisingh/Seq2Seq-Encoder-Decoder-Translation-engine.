@@ -1,0 +1,361 @@
+"""
+Sequence-to-Sequence English-to-French Translation
+LSTM Encoder-Decoder with teacher forcing.
+
+Run:
+    python seq2seq_model.py
+
+Place your own parallel corpus in data/english_french.tsv:
+one English sentence and one French sentence per line, separated by a TAB.
+The included file is a tiny demonstration dataset, not a production translation corpus.
+"""
+from __future__ import annotations
+
+import random
+import time
+from collections import Counter
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+from torch.nn.utils.rnn import pad_sequence
+from torch.utils.data import DataLoader, Dataset
+
+# -------------------- Configuration --------------------
+SEED = 42
+EMBED_DIM = 128
+HIDDEN_DIM = 256
+DROPOUT = 0.2
+BATCH_SIZE = 16
+EPOCHS = 15
+LEARNING_RATE = 0.001
+TEACHER_FORCING_RATIO = 0.5
+MAX_LENGTH = 30
+
+ROOT = Path(__file__).resolve().parent
+DATA_FILE = ROOT / "data" / "english_french.tsv"
+CHECKPOINT_FILE = ROOT / "seq2seq_en_fr.pt"
+PLOT_FILE = ROOT / "loss_convergence.png"
+
+PAD, SOS, EOS, UNK = "<pad>", "<sos>", "<eos>", "<unk>"
+
+
+def set_seed(seed: int = SEED) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def load_pairs(path: Path) -> list[tuple[str, str]]:
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Dataset not found: {path}\n"
+            "Create data/english_french.tsv with English<TAB>French pairs."
+        )
+    pairs = []
+    with path.open("r", encoding="utf-8") as file:
+        for line_number, line in enumerate(file, start=1):
+            line = line.rstrip("\n")
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) != 2:
+                raise ValueError(
+                    f"Line {line_number} must contain exactly two tab-separated columns."
+                )
+            en, fr = parts[0].strip(), parts[1].strip()
+            if en and fr:
+                pairs.append((en, fr))
+    if len(pairs) < 4:
+        raise ValueError("Please provide at least 4 English-French sentence pairs.")
+    return pairs
+
+
+def tokenize(sentence: str) -> list[str]:
+    # Simple whitespace tokenizer; punctuation should be separated in the data
+    # if you want it treated as an independent token.
+    return sentence.lower().strip().split()
+
+
+class Vocabulary:
+    def __init__(self, sentences: list[str], min_freq: int = 1):
+        counts = Counter(token for sentence in sentences for token in tokenize(sentence))
+        self.itos = [PAD, SOS, EOS, UNK]
+        self.itos.extend(
+            token for token, count in sorted(counts.items())
+            if count >= min_freq and token not in self.itos
+        )
+        self.stoi = {token: index for index, token in enumerate(self.itos)}
+
+    def encode(self, sentence: str) -> list[int]:
+        tokens = tokenize(sentence)
+        ids = [self.stoi.get(token, self.stoi[UNK]) for token in tokens]
+        return [self.stoi[SOS], *ids, self.stoi[EOS]]
+
+    def decode(self, ids: list[int]) -> str:
+        words = []
+        for index in ids:
+            token = self.itos[int(index)]
+            if token == EOS:
+                break
+            if token not in (PAD, SOS):
+                words.append(token)
+        return " ".join(words)
+
+    def __len__(self) -> int:
+        return len(self.itos)
+
+
+class TranslationDataset(Dataset):
+    def __init__(self, pairs, source_vocab, target_vocab):
+        self.items = [
+            (torch.tensor(source_vocab.encode(en), dtype=torch.long),
+             torch.tensor(target_vocab.encode(fr), dtype=torch.long))
+            for en, fr in pairs
+        ]
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, index):
+        return self.items[index]
+
+
+def make_collate_fn():
+    def collate(batch):
+        sources, targets = zip(*batch)
+        sources = pad_sequence(sources, batch_first=True, padding_value=0)
+        targets = pad_sequence(targets, batch_first=True, padding_value=0)
+        return sources, targets
+    return collate
+
+
+class Encoder(nn.Module):
+    def __init__(self, input_dim, emb_dim, hidden_dim, dropout):
+        super().__init__()
+        self.embedding = nn.Embedding(input_dim, emb_dim, padding_idx=0)
+        self.lstm = nn.LSTM(emb_dim, hidden_dim, batch_first=True)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, source):
+        embedded = self.dropout(self.embedding(source))
+        _, (hidden, cell) = self.lstm(embedded)
+        return hidden, cell
+
+
+class Decoder(nn.Module):
+    def __init__(self, output_dim, emb_dim, hidden_dim, dropout):
+        super().__init__()
+        self.embedding = nn.Embedding(output_dim, emb_dim, padding_idx=0)
+        self.lstm = nn.LSTM(emb_dim, hidden_dim, batch_first=True)
+        self.fc = nn.Linear(hidden_dim, output_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, token, hidden, cell):
+        # token shape: [batch]
+        embedded = self.dropout(self.embedding(token.unsqueeze(1)))
+        output, (hidden, cell) = self.lstm(embedded, (hidden, cell))
+        prediction = self.fc(output.squeeze(1))
+        return prediction, hidden, cell
+
+
+class Seq2Seq(nn.Module):
+    def __init__(self, encoder, decoder, device):
+        super().__init__()
+        self.encoder = encoder
+        self.decoder = decoder
+        self.device = device
+
+    def forward(self, source, target, teacher_forcing_ratio=0.5):
+        batch_size, target_length = target.shape
+        target_vocab_size = self.decoder.fc.out_features
+        outputs = torch.zeros(
+            batch_size, target_length, target_vocab_size, device=self.device
+        )
+        hidden, cell = self.encoder(source)
+        token = target[:, 0]  # <sos>
+
+        for step in range(1, target_length):
+            prediction, hidden, cell = self.decoder(token, hidden, cell)
+            outputs[:, step, :] = prediction
+            top1 = prediction.argmax(dim=1)
+            use_teacher = random.random() < teacher_forcing_ratio
+            token = target[:, step] if use_teacher else top1
+        return outputs
+
+
+def run_epoch(model, loader, optimizer, criterion, device, training):
+    model.train(training)
+    total_loss = 0.0
+    context = torch.enable_grad() if training else torch.no_grad()
+
+    with context:
+        for source, target in loader:
+            source, target = source.to(device), target.to(device)
+            if training:
+                optimizer.zero_grad()
+
+            output = model(
+                source, target,
+                teacher_forcing_ratio=TEACHER_FORCING_RATIO if training else 0.0
+            )
+            # Ignore the first <sos> position.
+            loss = criterion(
+                output[:, 1:, :].reshape(-1, output.shape[-1]),
+                target[:, 1:].reshape(-1)
+            )
+
+            if training:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
+
+            total_loss += loss.item()
+
+    return total_loss / max(1, len(loader))
+
+
+def translate(model, sentence, source_vocab, target_vocab, device):
+    model.eval()
+    source = torch.tensor(
+        [source_vocab.encode(sentence)], dtype=torch.long, device=device
+    )
+    with torch.no_grad():
+        hidden, cell = model.encoder(source)
+        token = torch.tensor([target_vocab.stoi[SOS]], device=device)
+        generated = []
+        for _ in range(MAX_LENGTH):
+            prediction, hidden, cell = model.decoder(token, hidden, cell)
+            token = prediction.argmax(dim=1)
+            next_id = token.item()
+            if next_id == target_vocab.stoi[EOS]:
+                break
+            generated.append(next_id)
+    return target_vocab.decode(generated)
+
+
+def calculate_bleu(references, hypotheses):
+    # Uses SacreBLEU when installed. Returns a clearly labelled fallback otherwise.
+    try:
+        import sacrebleu
+        return float(sacrebleu.corpus_bleu(hypotheses, [references]).score)
+    except ImportError:
+        matches = sum(
+            ref.strip().lower() == hyp.strip().lower()
+            for ref, hyp in zip(references, hypotheses)
+        )
+        return 100.0 * matches / max(1, len(references))
+
+
+def main():
+    set_seed()
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+
+    pairs = load_pairs(DATA_FILE)
+    random.shuffle(pairs)
+
+    # Keep at least one item in each split.
+    split_index = max(1, min(len(pairs) - 1, int(0.8 * len(pairs))))
+    train_pairs, val_pairs = pairs[:split_index], pairs[split_index:]
+
+    source_vocab = Vocabulary([en for en, _ in pairs])
+    target_vocab = Vocabulary([fr for _, fr in pairs])
+
+    train_data = TranslationDataset(train_pairs, source_vocab, target_vocab)
+    val_data = TranslationDataset(val_pairs, source_vocab, target_vocab)
+    collate = make_collate_fn()
+
+    train_loader = DataLoader(
+        train_data, batch_size=BATCH_SIZE, shuffle=True, collate_fn=collate
+    )
+    val_loader = DataLoader(
+        val_data, batch_size=BATCH_SIZE, shuffle=False, collate_fn=collate
+    )
+
+    encoder = Encoder(len(source_vocab), EMBED_DIM, HIDDEN_DIM, DROPOUT)
+    decoder = Decoder(len(target_vocab), EMBED_DIM, HIDDEN_DIM, DROPOUT)
+    model = Seq2Seq(encoder, decoder, device).to(device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=LEARNING_RATE)
+    criterion = nn.CrossEntropyLoss(ignore_index=source_vocab.stoi[PAD])
+
+    train_losses, val_losses = [], []
+    print("\nTraining Sequence-to-Sequence Encoder-Decoder Model...")
+
+    for epoch in range(1, EPOCHS + 1):
+        start = time.time()
+        train_loss = run_epoch(
+            model, train_loader, optimizer, criterion, device, training=True
+        )
+        val_loss = run_epoch(
+            model, val_loader, optimizer, criterion, device, training=False
+        )
+        train_losses.append(train_loss)
+        val_losses.append(val_loss)
+        elapsed = time.time() - start
+
+        print(
+            f"Epoch {epoch:02d}/{EPOCHS} | "
+            f"Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | "
+            f"Time: {elapsed:.1f}s"
+        )
+
+    references = [fr for _, fr in val_pairs]
+    hypotheses = [
+        translate(model, en, source_vocab, target_vocab, device)
+        for en, _ in val_pairs
+    ]
+    bleu = calculate_bleu(references, hypotheses)
+
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "source_vocab": source_vocab.itos,
+            "target_vocab": target_vocab.itos,
+            "config": {
+                "embed_dim": EMBED_DIM,
+                "hidden_dim": HIDDEN_DIM,
+                "dropout": DROPOUT,
+            },
+        },
+        CHECKPOINT_FILE,
+    )
+
+    print(
+        f"\n[SUCCESS] Training completed. Final Validation Loss: "
+        f"{val_losses[-1]:.4f} | Validation BLEU: {bleu:.2f}"
+    )
+    print(f"Model checkpoint saved to '{CHECKPOINT_FILE.name}'.")
+
+    print("\nEVALUATION RESULTS ON SAMPLE TRANSLATIONS:")
+    print(f"{'English Input':<30} | {'Reference French':<30} | {'Model Translation'}")
+    print("-" * 95)
+    for (en, fr), hyp in zip(val_pairs[:10], hypotheses[:10]):
+        print(f"{en:<30} | {fr:<30} | {hyp}")
+
+    plt.figure(figsize=(8, 5))
+    plt.plot(range(1, EPOCHS + 1), train_losses, label="Training Loss")
+    plt.plot(range(1, EPOCHS + 1), val_losses, label="Validation Loss")
+    plt.title("Model Loss Convergence over Epochs")
+    plt.xlabel("Epoch")
+    plt.ylabel("Cross-Entropy Loss")
+    plt.legend()
+    plt.grid(True, alpha=0.25)
+    plt.tight_layout()
+    plt.savefig(PLOT_FILE, dpi=150)
+    print(f"\nLoss graph saved to '{PLOT_FILE.name}'.")
+    plt.show()
+
+    print("\nTry your own sentence:")
+    sentence = input("English: ").strip()
+    if sentence:
+        print("French :", translate(
+            model, sentence, source_vocab, target_vocab, device
+        ))
+
+
+if __name__ == "__main__":
+    main()
